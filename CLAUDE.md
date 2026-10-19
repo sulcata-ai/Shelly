@@ -180,7 +180,14 @@ and each ask and outcome is logged (`approval <id> …`).
 results in one user message. Within a turn, append the assistant's full `content`
 (thinking blocks included) back unchanged; never rebuild it from text. Check
 `stop_reason` before reading content: `refusal` and `max_tokens` get a plain apology
-reply, not a crash. Cap tool iterations per turn (`MAX_STEPS`, 10).
+reply, not a crash. Cap tool iterations per turn (`MAX_STEPS`, 10). A response
+that ends (`end_turn`) with no text gets one `NUDGE`: its content (often thinking
+only) goes back as the assistant turn, then a user message asking for a text reply
+without repeating tool calls (if the content is empty, the nudge is appended to the
+last user message instead; the API accepts both, checked 2026-10-19). It happened
+once live, after `remember`. Empty again: if tools ran, the reply is
+`EMPTY_AFTER_TOOLS` naming them, so the operator does not resend and repeat them;
+otherwise `ERROR_REPLY`.
 
 `Agent.reply(chat_id, text)` is the core's whole interface: it records the user
 message, builds the window, runs the loop and returns text to send — always text,
@@ -483,6 +490,9 @@ only bold (`__` is left alone — it is nearly always a dunder), and only http(s
 links become links. `split()` cuts at 3800 characters on paragraph, then line,
 boundaries, and closes/reopens a code fence cut in half. Each piece is sent as
 HTML and falls back to plain text if Telegram rejects it or it grows past 4096.
+`on_error` logs a `NetworkError` with no update (the long poll dropping, which the
+library retries by itself; about three a day on the Jetson's link) as one warning
+line; any other handler error keeps its traceback.
 
 ## Roadmap
 

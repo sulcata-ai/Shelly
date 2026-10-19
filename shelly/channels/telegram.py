@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, MessageLimit, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, MessageHandler,
                           filters)
 
@@ -359,4 +359,10 @@ def run(cfg, start):
 
 
 async def on_error(update, context):
+    # A dropped long-poll connection: the library reconnects by itself and no
+    # update is lost, so one line, not a traceback that reads like a crash.
+    if update is None and isinstance(context.error, NetworkError):
+        log.warning('telegram connection dropped while polling (%s); reconnecting', context.error)
+        return
+
     log.error('unhandled error in a telegram handler', exc_info=context.error)

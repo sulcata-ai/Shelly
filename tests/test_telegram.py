@@ -170,3 +170,25 @@ class Send(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Errors(unittest.TestCase):
+    ''' a dropped polling connection is a one-line warning; anything else keeps its traceback '''
+
+    def test_a_dropped_poll_is_a_warning(self):
+        from types import SimpleNamespace
+        from telegram.error import NetworkError
+
+        with self.assertLogs('shelly.channels.telegram', level='WARNING') as logs:
+            asyncio.run(channel_module.on_error(None, SimpleNamespace(error=NetworkError('httpx.ReadError: '))))
+
+        self.assertEqual([r.levelname for r in logs.records], ['WARNING'])
+        self.assertIsNone(logs.records[0].exc_info)
+
+    def test_a_handler_failure_is_an_error(self):
+        from types import SimpleNamespace
+
+        with self.assertLogs('shelly.channels.telegram', level='WARNING') as logs:
+            asyncio.run(channel_module.on_error(object(), SimpleNamespace(error=RuntimeError('boom'))))
+
+        self.assertEqual([r.levelname for r in logs.records], ['ERROR'])

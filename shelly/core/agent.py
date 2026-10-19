@@ -33,6 +33,12 @@ ERROR_REPLY = 'Something went wrong on my side and I could not answer. Try again
 REFUSAL_REPLY = "I can't help with that one."
 STEPS_REPLY = 'That took more steps than I allow myself in one go, so I stopped. Try narrowing it down?'
 CUT_OFF_NOTE = '\n\n(cut off -- that reply ran past my length limit)'
+# After tools ran, "something went wrong" would invite the operator to send the
+# message again and repeat what was already done; say what was done instead.
+EMPTY_AFTER_TOOLS = 'I did that ({tools}), but my written reply came out empty. Ask me if you want the details.'
+# A turn that ends with no text gets one nudge; it has happened after tool calls.
+NUDGE = ('(Shelly: your last response had no text for the operator. Reply to them now in text. '
+         'Tools you already called have run; do not call them again.)')
 
 
 class Agent:
@@ -136,6 +142,9 @@ class Agent:
         if len(self.registry):
             request['tools'] = self.registry.params()
 
+        nudged = False
+        tools_run = []
+
         for _ in range(MAX_STEPS):
             response = await self.client.beta.messages.create(messages=messages, **request)
             turn.add(response)
@@ -154,16 +163,38 @@ class Agent:
                 messages.append({'role': 'assistant', 'content': response.content})
 
                 if stop == 'tool_use':
-                    turn.called([b.name for b in response.content if b.type == 'tool_use'])
+                    names = [b.name for b in response.content if b.type == 'tool_use']
+                    turn.called(names)
+                    tools_run += [n for n in names if n not in tools_run]
                     messages.append({'role': 'user', 'content': await self._call_tools(response.content)})
 
                 continue
 
             text = '\n\n'.join(b.text for b in response.content if b.type == 'text' and b.text).strip()
 
+            if not text and stop == 'end_turn' and not nudged:
+                log.warning('empty reply after %s; asking once more', ', '.join(tools_run) or 'no tools')
+                nudged = True
+
+                if response.content:
+                    messages.append({'role': 'assistant', 'content': response.content})
+                    messages.append({'role': 'user', 'content': NUDGE})
+                else:
+                    # No assistant content to append: the nudge joins the last user message.
+                    last = messages[-1]
+                    content = last['content'] if isinstance(last['content'], list) else \
+                        [{'type': 'text', 'text': last['content']}]
+                    messages[-1] = {**last, 'content': content + [{'type': 'text', 'text': NUDGE}]}
+
+                continue
+
             if not text:
                 log.warning('empty reply, stop_reason=%s', stop)
                 turn.outcome = 'empty'
+
+                if tools_run:
+                    return EMPTY_AFTER_TOOLS.format(tools=', '.join(tools_run)), False
+
                 return ERROR_REPLY, False
 
             if stop == 'max_tokens':

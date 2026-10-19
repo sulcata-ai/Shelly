@@ -115,10 +115,28 @@ class Failures(AgentCase):
         self.assertEqual(self.stored()[-1], ('assistant', answer))
 
     def test_an_empty_reply_is_not_remembered(self):
-        agent = self.make(response(thinking()))
+        agent = self.make(response(thinking()), response(thinking()))
 
         self.assertEqual(run(agent.reply(1, 'hi')), agent_module.ERROR_REPLY)
         self.assertEqual(self.stored(), [('user', 'hi')])
+
+    def test_an_empty_reply_is_nudged_once_for_text(self):
+        agent = self.make(response(thinking()), response(text('there you go')))
+
+        self.assertEqual(run(agent.reply(1, 'hi')), 'there you go')
+        nudge = self.claude.requests[1]['messages'][-1]
+        self.assertEqual(nudge, {'role': 'user', 'content': agent_module.NUDGE})
+        self.assertEqual(self.claude.requests[1]['messages'][-2]['role'], 'assistant')
+        self.assertEqual(self.stored()[-1], ('assistant', 'there you go'))
+
+    def test_an_empty_response_with_no_content_nudges_inside_the_last_user_message(self):
+        agent = self.make(response(), response(text('ok')))
+
+        run(agent.reply(1, 'hi'))
+
+        last = self.claude.requests[1]['messages'][-1]
+        self.assertEqual(last['role'], 'user')
+        self.assertEqual(last['content'][-1], {'type': 'text', 'text': agent_module.NUDGE})
 
     def test_after_a_failure_the_next_window_joins_the_unanswered_message(self):
         agent = self.make(response(stop='refusal'), response(text('ok')))
@@ -130,6 +148,15 @@ class Failures(AgentCase):
 
 
 class Tools(AgentCase):
+
+    def test_empty_twice_after_tools_says_what_was_done(self):
+        agent = self.make(response(tool_use('echo', {'value': 'x'}), stop='tool_use'),
+                          response(thinking()), response(thinking()), tools=[echo_tool()])
+
+        answer = run(agent.reply(1, 'note this'))
+
+        self.assertEqual(answer, agent_module.EMPTY_AFTER_TOOLS.format(tools='echo'))
+        self.assertEqual(self.stored(), [('user', 'note this')])
 
     def test_a_tool_round_trip(self):
         agent = self.make(
