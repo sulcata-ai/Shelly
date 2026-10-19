@@ -374,3 +374,96 @@ class Tools(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Budgets(unittest.TestCase):
+    ''' the traps: an alert every sync, a 2 a.m. alert, an alert for what the
+    operator just set, transfers counted as spending, and uncategorized spending
+    silently counting toward nothing '''
+
+    def setUp(self):
+        self.store = Finance(FakeDb())
+        self.registry = Registry()
+        self.bridge = FakeBridge({'accounts': []})
+        finance.register(self.registry, self.bridge, self.store, TZ, CHAT)
+
+    def spend(self, *items, when=None):
+        ''' (id, amount, mcc or "", account) each, saved as one sync would '''
+
+        when = when or datetime.now(timezone.utc)
+        accounts = {}
+
+        for id, value, mcc, acct in items:
+            accounts.setdefault(acct, []).append(tx(id, value, when, f'Shop {id}', mcc=mcc))
+
+        run(self.store.save({'accounts': [account(a, a.title(), '0', txs) for a, txs in accounts.items()]},
+                            {}, when - timedelta(days=1), when))
+
+    def call(self, name, **args):
+        text, error = run(self.registry.run(name, args))
+        self.assertFalse(error, text)
+        return text
+
+    def test_the_month_so_far_is_in_the_prompt(self):
+        self.spend(('1', '-82.00', '5812', 'card'))
+        self.call('set_budget', category='Dining', monthly='$100')
+
+        block = run(self.registry.context())[0]
+
+        self.assertIn('Dining $82.00 of $100.00 (82%', block)
+
+    def test_status_shows_left_unbudgeted_and_uncategorized(self):
+        self.spend(('1', '-30.00', '5812', 'card'), ('2', '-200.00', '5411', 'card'), ('3', '-15.00', '', 'card'))
+        self.call('set_budget', category='Dining', monthly='100')
+
+        text = self.call('budget_status', month='')
+
+        self.assertIn('- Dining: $30.00 of $100.00 (30%), $70.00 left', text)
+        self.assertIn('Biggest with no budget: Groceries $200.00', text)
+        self.assertIn('1 transactions ($15.00) have no category', text)
+
+    def test_transfers_and_refunds_are_not_spending(self):
+        self.spend(('1', '-500.00', '5812', 'checking'), ('2', '500.00', '', 'card'),
+                   ('3', '-40.00', '5812', 'card'), ('4', '10.00', '5812', 'card'))
+        self.call('set_budget', category='Dining', monthly='100')
+
+        self.assertIn('- Dining: $30.00 of $100.00', self.call('budget_status', month=''))
+
+    def test_an_empty_amount_removes_and_nonsense_is_refused(self):
+        self.call('set_budget', category='Dining', monthly='100')
+
+        self.assertIn('Removed', self.call('set_budget', category='Dining', monthly=''))
+        _, error = run(self.registry.run('set_budget', {'category': 'Dining', 'monthly': 'lots'}))
+        self.assertTrue(error)
+
+    def test_each_threshold_is_told_once_a_month(self):
+        self.spend(('1', '-85.00', '5812', 'card'), when=NOW - timedelta(hours=1))
+        run(self.store.set_budget('Dining', '100', NOW))
+
+        first = run(self.registry.poll(NOW))                              # 12:00 local, a sync
+        again = run(self.registry.poll(NOW + timedelta(hours=6)))         # 18:00, the next sync
+        self.spend(('2', '-20.00', '5812', 'card'), when=NOW + timedelta(hours=7))
+        night = run(self.registry.poll(NOW + timedelta(hours=12)))        # 00:00, synced, quiet
+        over = run(self.registry.poll(NOW + timedelta(hours=19)))         # 07:00
+
+        self.assertEqual(len(first), 1)
+        self.assertIn('Dining: $85.00 of $100.00 (85%)', first[0][1])
+        self.assertEqual((again, night), ([], []))
+        self.assertIn('Dining: $105.00 of $100.00 (105%), over budget', over[0][1])
+
+    def test_alerts_wait_out_the_night(self):
+        night = datetime(2026, 10, 17, 7, 0, tzinfo=timezone.utc)      # 02:00 local
+        morning = datetime(2026, 10, 17, 13, 0, tzinfo=timezone.utc)   # 08:00 local
+        self.spend(('1', '-90.00', '5812', 'card'), when=night - timedelta(hours=1))
+        run(self.store.set_budget('Dining', '100', night))
+
+        self.assertEqual(run(self.registry.poll(night)), [])
+        self.assertEqual(len(run(self.registry.poll(morning))), 1)
+
+    def test_setting_a_budget_already_passed_is_not_an_alert_too(self):
+        self.spend(('1', '-150.00', '5812', 'card'))
+        reply = self.call('set_budget', category='Dining', monthly='100')
+
+        self.assertIn('(150%)', reply)
+        self.assertIn('no separate alert for the 100% already passed; no more alerts', reply)
+        self.assertEqual(run(self.registry.poll(datetime.now(timezone.utc).replace(hour=17))), [])

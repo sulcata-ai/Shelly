@@ -415,6 +415,20 @@ URL that could be logged.
   again before answering. In the first live check (real data, September) it
   sorted 60 merchants in two rounds for $0.17; it then reports the guesses it is
   unsure of so the operator can correct them.
+- **Budgets.** `fin_budgets` (`_id` the category lowercased: `{category, monthly,
+  updated_at}`), set by the unasked `set_budget(category, monthly)` (empty or 0
+  removes). Spent in a month is money out less refunds per category (`category_of`),
+  transfers left out, uncategorized counted apart. The balances block ends with
+  one line: each budget's month to date, percent, and pace (over budget, ahead of
+  pace past 110% of the pro-rata amount, on pace), plus the uncategorized total;
+  it is cached until a sync, `categorize`, `set_budget` or the local day changes
+  it. `budget_status(month)` gives left/over per budget, the biggest unbudgeted
+  categories and the uncategorized total. **Alerts:** after a sync or a category
+  or budget change, the poller (outside 22:00–07:00 local) sends "💸 Budget
+  check" the first time each budget passes 80% and 100% in a month, a template;
+  what was told is `fin_sync._id="budget_alerts"` `{month, sent: {key: percent}}`.
+  `set_budget` marks what the month has already passed as told, and its reply
+  says so (in the live check Claude had promised an alert that would not come).
 - **Errors are told once.** Bank messages from the account set (a connection that
   needs signing in again) are sent as "🏦 Your bank connection reported" when new;
   a 402 (subscription lapsed) or 403 (access revoked) as "🏦 Bank sync stopped",
@@ -518,7 +532,7 @@ Later — candidates, not commitments
 - [ ] Mail alerts: AI triage (small model) for mail outside Primary, if too quiet
 - [x] Finance: SimpleFIN sync, balances, transactions, spending summaries (first real sync 2026-10-16)
 - [x] Finance: merchant categories Shelly assigns (the operator's banks send no merchant code)
-- [ ] Finance: budgets and planning on top (targets per category, alerts when over)
+- [x] Finance: monthly budgets per category, month to date in the prompt, 80%/100% alerts
 - [x] Dashboard: a view of the to-do list
 - [x] Commands: `/reset` (start a fresh window), `/status`
 - [x] Dashboard: conversation view and usage in `../Shelly-Web-App` (live at sulcata.ai)

@@ -14,6 +14,10 @@ the categorize tool:
   at is when it happened (transacted_at, else posted), UTC.
 - fin_sync, _id "state": {synced_at, history_from, errors, failure} -- when the
   last sync succeeded, how far back the data goes, and what was already told.
+- fin_budgets: one per budgeted category, _id the category lowercased:
+  {category, monthly (decimal string), updated_at}.
+- fin_sync, _id "budget_alerts": {month: "YYYY-MM", sent: {category key: highest
+  threshold told}} -- kept apart from "state", which the sync rewrites.
 - fin_categories: one per merchant, _id the merchant's lowercased name as the
   summaries show it: {category, updated_at}. Shelly assigns them; they apply to
   past and future transactions alike.
@@ -32,6 +36,7 @@ ACCOUNTS = 'fin_accounts'
 TRANSACTIONS = 'fin_transactions'
 SYNC = 'fin_sync'
 CATEGORIES = 'fin_categories'
+BUDGETS = 'fin_budgets'
 
 
 def _when(epoch):
@@ -107,6 +112,7 @@ class Finance:
         self.transactions_docs = db[TRANSACTIONS]
         self.sync_docs = db[SYNC]
         self.category_docs = db[CATEGORIES]
+        self.budget_docs = db[BUDGETS]
 
     async def ensure_indexes(self):
         await self.transactions_docs.create_index([('at', -1)])
@@ -174,3 +180,24 @@ class Finance:
 
     async def remove_category(self, key):
         return (await self.category_docs.delete_one({'_id': key})).deleted_count > 0
+
+    async def budgets(self):
+        ''' category key -> {category, monthly}, by category name '''
+
+        docs = await self.budget_docs.find({}).sort('category', 1).to_list()
+
+        return {d['_id']: d for d in docs}
+
+    async def set_budget(self, category, monthly, now):
+        key = category.lower()
+        await self.budget_docs.replace_one(
+            {'_id': key}, {'_id': key, 'category': category, 'monthly': monthly, 'updated_at': now}, upsert=True)
+
+    async def remove_budget(self, category):
+        return (await self.budget_docs.delete_one({'_id': category.lower()})).deleted_count > 0
+
+    async def budget_alerts(self):
+        return await self.sync_docs.find_one({'_id': 'budget_alerts'}) or {'month': None, 'sent': {}}
+
+    async def save_budget_alerts(self, doc):
+        await self.sync_docs.replace_one({'_id': 'budget_alerts'}, {**doc, '_id': 'budget_alerts'}, upsert=True)

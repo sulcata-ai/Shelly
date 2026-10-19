@@ -10,6 +10,11 @@ fresh data, and not more than once an hour.
 Nothing here can move money: there is no such call in SimpleFIN. Balances are
 in every prompt; transactions only when a tool asks. Bank error messages (a
 connection that needs signing in again) are told to the operator once each.
+
+Budgets are a monthly amount per category. Month-to-date spending against them
+is in the prompt, and after a sync the poller tells the operator the first time
+a category passes each of THRESHOLDS in a month (a template, no Claude), held
+through the night like mail alerts.
 '''
 
 import asyncio
@@ -17,7 +22,7 @@ import logging
 import re
 from collections import defaultdict
 from datetime import date, datetime, time as clock_time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from shelly.core.tools import Tool
 from shelly.integrations.simplefin import MAX_DAYS, SimpleFinError, errors, institutions
@@ -40,6 +45,9 @@ UNSORTED_SHOWN = 80               # merchants without a category listed under a 
 MOST_ASSIGNED = 100
 CATEGORY_LIMIT = 40
 GROUP_BY = ('category', 'merchant', 'account', 'month')
+THRESHOLDS = (80, 100)            # percent of a monthly budget worth a message, once each a month
+QUIET_FROM, QUIET_UNTIL = 22, 7   # local hours when budget alerts wait
+UNBUDGETED_SHOWN = 8
 
 # Card-network merchant category codes (MCC) to budget categories: (first, last, name).
 # Approximate by nature -- a supermarket pharmacy is groceries -- and only card
@@ -103,6 +111,17 @@ When the operator corrects a category, update it here.'''
 
 LIST_CATEGORIES = '''The merchant categories assigned so far, grouped by category, \
 optionally only those whose merchant or category contains query (empty for all).'''
+
+SET_BUDGET = '''Set the operator's monthly budget for a spending category, or change \
+it; an empty monthly removes the budget. category is a category name as spending_summary \
+shows it (Dining, Groceries, ...), so the merchants already sorted into it count. monthly is \
+the amount per calendar month in dollars, e.g. "500". Spending against budgets is in your \
+prompt; Shelly also messages the operator when a category passes 80% and 100% in a month.'''
+
+BUDGET_STATUS = '''How the operator is doing against their monthly budgets: spent, \
+left and pace per budgeted category, the biggest categories with no budget, and how much \
+spending has no category yet (and so counts toward no budget). month is YYYY-MM, or empty \
+for the current month. Transfers between their own accounts are left out.'''
 
 SYNC = '''Fetch the newest balances and transactions from the operator's banks now, \
 instead of waiting for the next automatic sync (every 6 hours). Banks themselves update \
@@ -212,11 +231,41 @@ def transfers(docs):
     return paired
 
 
+def quiet(moment, tz):
+    hour = moment.astimezone(tz).hour
+
+    return hour >= QUIET_FROM or hour < QUIET_UNTIL
+
+
+def month_bounds(month, tz, now):
+    ''' (start, end) UTC, the first local day, its number of days, and a label '''
+
+    if (month or '').strip():
+        try:
+            first = date.fromisoformat(month.strip()[:7] + '-01')
+        except ValueError:
+            raise ValueError('month must be YYYY-MM, or empty for this month.')
+    else:
+        first = now.astimezone(tz).date().replace(day=1)
+
+    following = (first + timedelta(days=32)).replace(day=1)
+
+    def utc(day):
+        return datetime.combine(day, clock_time(), tz).astimezone(timezone.utc)
+
+    return utc(first), utc(following), first, (following - first).days, f'{first:%B %Y}'
+
+
 def register(registry, api, store, tz, chat_id):
     ''' the sync poller, the balances block and the money tools '''
 
     lock = asyncio.Lock()
     next_try = [None]
+    # Budget alerts are checked after a sync lands or a category or budget changes.
+    check_budgets = [True]
+    # The budget line in the prompt, kept until a sync, category or budget changes it.
+    version = [0]
+    budget_cache = {}
 
     async def sync(now):
         ''' fetch from the Bridge and save; returns (accounts, transactions, new bank errors)
@@ -255,6 +304,14 @@ def register(registry, api, store, tz, chat_id):
             return accounts, saved, new
 
     async def poll(now):
+        told = await sync_poll(now)
+
+        if check_budgets[0] and not quiet(now, tz):
+            told += await budget_alerts(now)
+
+        return told
+
+    async def sync_poll(now):
         if next_try[0] is not None and now < next_try[0]:
             return []
 
@@ -283,6 +340,7 @@ def register(registry, api, store, tz, chat_id):
             return []
 
         next_try[0] = now + SYNC_EVERY
+        check_budgets[0] = True
 
         if new and chat_id is not None:
             return [(chat_id, '🏦 Your bank connection reported:\n' + '\n'.join(f'- {e}' for e in new))]
@@ -330,7 +388,126 @@ def register(registry, api, store, tz, chat_id):
         if state.get('errors'):
             lines.append('Bank connection problems reported: ' + '; '.join(state['errors']))
 
+        if budget := await budget_block(synced, now=datetime.now(timezone.utc)):
+            lines.append(budget)
+
         return '\n'.join(lines)
+
+    async def month_spending(begin, finish):
+        ''' (category key -> [spent, count, name], [uncategorized spent, count]) for a period
+
+        Spent is money out less refunds; transfers between own accounts are left out.
+        '''
+
+        docs = await store.transactions(begin, finish)
+        moved = transfers(docs)
+        rules = await store.categories()
+        spent = defaultdict(lambda: [Decimal(0), 0, ''])
+        unsorted = [Decimal(0), 0]
+
+        for d in docs:
+            if d['_id'] in moved:
+                continue
+
+            value = amount(d['amount'])
+            kind = category_of(d, rules)
+
+            if kind == 'Uncategorized':
+                if value < 0:
+                    unsorted[0] -= value
+                    unsorted[1] += 1
+                continue
+
+            row = spent[kind.lower()]
+            row[0] -= value
+            row[1] += 1
+            row[2] = kind
+
+        return spent, unsorted
+
+    async def budget_view(month, now):
+        ''' everything the budget line, tool and alerts need for one month '''
+
+        begin, finish, first, days, label = month_bounds(month, tz, now)
+        budgets = await store.budgets()
+        spent, unsorted = await month_spending(begin, finish)
+        today = now.astimezone(tz).date()
+        current = first <= today < first + timedelta(days=days)
+        elapsed = (today - first).days + 1 if current else days
+        rows = []
+
+        for key, b in budgets.items():
+            limit = amount(b['monthly'])
+            used = spent[key][0] if key in spent else Decimal(0)
+            percent = int(used * 100 / limit) if limit > 0 else 0
+            pace = None
+
+            if current and limit > 0:
+                expected = limit * elapsed / days
+                pace = 'over budget' if used > limit else 'ahead of pace' if used > expected * Decimal('1.1') else 'on pace'
+
+            rows.append({'key': key, 'category': b['category'], 'limit': limit, 'used': used,
+                         'percent': percent, 'pace': pace})
+
+        return {'rows': rows, 'spent': spent, 'unsorted': unsorted, 'label': label,
+                'current': current, 'elapsed': elapsed, 'days': days, 'budgets': budgets}
+
+    async def budget_block(synced, now):
+        key = (version[0], synced, now.astimezone(tz).date())
+
+        if key in budget_cache:
+            return budget_cache[key]
+
+        view = await budget_view('', now)
+        text = None
+
+        if view['rows']:
+            parts = [f'{r["category"]} {money(r["used"])} of {money(r["limit"])} ({r["percent"]}%'
+                     + (f', {r["pace"]}' if r['pace'] else '') + ')' for r in view['rows']]
+            text = (f'Monthly budgets, {view["label"]} so far (day {view["elapsed"]} of {view["days"]}): '
+                    + '; '.join(parts) + '.')
+
+            if view['unsorted'][1]:
+                text += (f' {view["unsorted"][1]} transactions ({money(view["unsorted"][0])}) this month have no '
+                         f'category, so count toward no budget; sort them with categorize when it matters.')
+
+        budget_cache.clear()
+        budget_cache[key] = text
+
+        return text
+
+    async def budget_alerts(now):
+        check_budgets[0] = False
+
+        if chat_id is None or not await store.budgets():
+            return []
+
+        view = await budget_view('', now)
+        month = f'{now.astimezone(tz):%Y-%m}'
+        doc = await store.budget_alerts()
+
+        if doc.get('month') != month:
+            doc = {'month': month, 'sent': {}}
+
+        lines = []
+
+        for r in view['rows']:
+            crossed = max([t for t in THRESHOLDS if r['percent'] >= t], default=0)
+
+            if crossed > doc['sent'].get(r['key'], 0):
+                doc['sent'][r['key']] = crossed
+                left = view['days'] - view['elapsed']
+                lines.append(f'- {r["category"]}: {money(r["used"])} of {money(r["limit"])} ({r["percent"]}%)'
+                             + (', over budget' if crossed >= 100 else '')
+                             + f', {left} day{"s" if left != 1 else ""} left in {now.astimezone(tz):%B}')
+
+        await store.save_budget_alerts(doc)
+
+        if not lines:
+            return []
+
+        log.info('budget alerts: %d', len(lines))
+        return [(chat_id, '💸 Budget check:\n' + '\n'.join(lines))]
 
     async def chosen(account):
         ''' account ids whose name or bank contains account, or None for all '''
@@ -503,6 +680,9 @@ def register(registry, api, store, tz, chat_id):
             # The same cleaning the summaries apply, so "KROGER #123" finds "Kroger".
             key = merchant({'description': name}).lower()
 
+            version[0] += 1
+            check_budgets[0] = True
+
             if kind:
                 await store.set_category(key, kind, now)
                 saved.append(f'{name} → {kind}')
@@ -528,6 +708,84 @@ def register(registry, api, store, tz, chat_id):
             return 'No categories assigned' + (f' matching {query!r}.' if query else ' yet.')
 
         return '\n'.join(f'{kind}: {", ".join(names)}' for kind, names in sorted(grouped.items()))
+
+    async def set_budget(category, monthly):
+        category = plain(category, CATEGORY_LIMIT)
+
+        if not category:
+            raise ValueError('category must not be empty.')
+
+        version[0] += 1
+        monthly = str(monthly or '').strip().replace('$', '').replace(',', '')
+
+        try:
+            limit = Decimal(monthly) if monthly else Decimal(0)
+        except InvalidOperation:
+            raise ValueError('monthly must be an amount like 500, or empty to remove the budget.')
+
+        if limit < 0 or not limit.is_finite():
+            raise ValueError('monthly must be a positive amount like 500, or empty to remove the budget.')
+
+        if limit == 0:
+            removed = await store.remove_budget(category)
+            return f'Removed the {category} budget.' if removed else f'There was no {category} budget.'
+
+        limit = limit.quantize(Decimal('0.01'))
+
+        now = datetime.now(timezone.utc)
+        await store.set_budget(category, str(limit), now)
+
+        # What this month has already crossed is not news: the reply says it.
+        view = await budget_view('', now)
+        row = next(r for r in view['rows'] if r['key'] == category.lower())
+        doc = await store.budget_alerts()
+        month = f'{now.astimezone(tz):%Y-%m}'
+
+        if doc.get('month') != month:
+            doc = {'month': month, 'sent': {}}
+
+        passed = max([t for t in THRESHOLDS if row['percent'] >= t], default=0)
+        doc['sent'][row['key']] = passed
+        await store.save_budget_alerts(doc)
+        upcoming = [t for t in THRESHOLDS if t > passed]
+        alerts = (f'the next alert comes at {upcoming[0]}%.' if upcoming else 'no more alerts for it this month.')
+        alerts = (f' The operator gets no separate alert for the {passed}% already passed; {alerts}' if passed
+                  else f' {alerts[0].upper()}{alerts[1:]}')
+
+        known = {c.lower() for c in (await store.categories()).values()} | {c.lower() for c in CATEGORY_NAMES}
+        note = '' if category.lower() in known else (f' No merchant is in {category} yet; assign some with '
+                                                      f'categorize or it will stay at $0.')
+
+        return (f'{category} budget set to {money(limit)} a month. So far in {view["label"]}: '
+                f'{money(row["used"])} ({row["percent"]}%).' + alerts + note)
+
+    async def budget_status(month):
+        now = datetime.now(timezone.utc)
+        view = await budget_view(month, now)
+        lines = [f'Budgets for {view["label"]}' + (f' (day {view["elapsed"]} of {view["days"]})' if view['current'] else '')
+                 + ', spending less refunds, transfers between own accounts left out:']
+
+        if not view['rows']:
+            lines.append('No budgets set yet (set_budget).')
+
+        for r in view['rows']:
+            left = r['limit'] - r['used']
+            lines.append(f'- {r["category"]}: {money(r["used"])} of {money(r["limit"])} ({r["percent"]}%), '
+                         + (f'{money(left)} left' if left >= 0 else f'{money(-left)} over')
+                         + (f', {r["pace"]}' if r['pace'] else ''))
+
+        others = sorted(((row[2], row[0]) for key, row in view['spent'].items()
+                         if key not in view['budgets'] and row[0] > 0), key=lambda item: -item[1])
+
+        if others:
+            lines.append('Biggest with no budget: ' + ', '.join(f'{name} {money(total)}'
+                                                                 for name, total in others[:UNBUDGETED_SHOWN]))
+
+        if view['unsorted'][1]:
+            lines.append(f'{view["unsorted"][1]} transactions ({money(view["unsorted"][0])}) have no category and '
+                         f'count toward no budget: run spending_summary by category for this month to sort them.')
+
+        return '\n'.join(lines)
 
     async def sync_finances():
         now = datetime.now(timezone.utc)
@@ -562,6 +820,8 @@ def register(registry, api, store, tz, chat_id):
              _object(assignments={'type': 'array', 'items': _object(merchant=TEXT, category=TEXT)}),
              categorize, strict=False),
         Tool('merchant_categories', LIST_CATEGORIES, _object(query=TEXT), merchant_categories, strict=False),
+        Tool('set_budget', SET_BUDGET, _object(category=TEXT, monthly=TEXT), set_budget, strict=False),
+        Tool('budget_status', BUDGET_STATUS, _object(month=TEXT), budget_status, strict=False),
         Tool('sync_finances', SYNC, _object(), sync_finances, strict=False),
     )
     registry.add_context(balances)
