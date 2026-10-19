@@ -15,6 +15,11 @@ Budgets are a monthly amount per category. Month-to-date spending against them
 is in the prompt, and after a sync the poller tells the operator the first time
 a category passes each of THRESHOLDS in a month (a template, no Claude), held
 through the night like mail alerts.
+
+On REVIEW_DAY of each month, after that day's sync, the poller asks Claude
+(an Ask) to review the month before: the budgets, the change from the month
+before that, and what to adjust. The figures are worked out here and handed
+over; Claude sorts any new merchants first, then writes it.
 '''
 
 import asyncio
@@ -24,7 +29,7 @@ from collections import defaultdict
 from datetime import date, datetime, time as clock_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
-from shelly.core.tools import Tool
+from shelly.core.tools import Ask, Tool
 from shelly.integrations.simplefin import MAX_DAYS, SimpleFinError, errors, institutions
 from shelly.memory.finance import amount
 
@@ -48,6 +53,8 @@ GROUP_BY = ('category', 'merchant', 'account', 'month')
 THRESHOLDS = (80, 100)            # percent of a monthly budget worth a message, once each a month
 QUIET_FROM, QUIET_UNTIL = 22, 7   # local hours when budget alerts wait
 UNBUDGETED_SHOWN = 8
+# The monthly review waits a day into the month: the last day's card charges post late.
+REVIEW_DAY, REVIEW_HOUR = 2, 9
 
 # Card-network merchant category codes (MCC) to budget categories: (first, last, name).
 # Approximate by nature -- a supermarket pharmacy is groceries -- and only card
@@ -122,6 +129,17 @@ BUDGET_STATUS = '''How the operator is doing against their monthly budgets: spen
 left and pace per budgeted category, the biggest categories with no budget, and how much \
 spending has no category yet (and so counts toward no budget). month is YYYY-MM, or empty \
 for the current month. Transfers between their own accounts are left out.'''
+
+REVIEW = '''(Shelly: this is not from the operator. It is {day:%A %d %B}, time for the \
+monthly money review of {label}, which you send unprompted. First, if the figures below \
+list merchants with no category, assign them with categorize and call budget_status for \
+{month} again, so the review uses the corrected numbers. Then write the review for a \
+phone, short and in plain words: how each budget did, the biggest changes from {before}, \
+anything you agreed with the operator to watch (check your notes), and one to \
+three concrete suggestions -- a budget to change, a habit to try -- for them to agree \
+to. Do not call tools that ask the operator for approval.)
+
+{figures}'''
 
 SYNC = '''Fetch the newest balances and transactions from the operator's banks now, \
 instead of waiting for the next automatic sync (every 6 hours). Banks themselves update \
@@ -266,6 +284,8 @@ def register(registry, api, store, tz, chat_id):
     # The budget line in the prompt, kept until a sync, category or budget changes it.
     version = [0]
     budget_cache = {}
+    # The last month reviewed, read from the store on the first tick.
+    reviewed = [None]
 
     async def sync(now):
         ''' fetch from the Bridge and save; returns (accounts, transactions, new bank errors)
@@ -308,6 +328,8 @@ def register(registry, api, store, tz, chat_id):
 
         if check_budgets[0] and not quiet(now, tz):
             told += await budget_alerts(now)
+
+        told += await month_review(now)
 
         return told
 
@@ -508,6 +530,73 @@ def register(registry, api, store, tz, chat_id):
 
         log.info('budget alerts: %d', len(lines))
         return [(chat_id, '💸 Budget check:\n' + '\n'.join(lines))]
+
+    async def month_review(now):
+        ''' an Ask for last month's review: once, on REVIEW_DAY or after, after a sync that day '''
+
+        if chat_id is None:
+            return []
+
+        local = now.astimezone(tz)
+        month = f'{(local.date().replace(day=1) - timedelta(days=1)):%Y-%m}'
+
+        if reviewed[0] is None:
+            reviewed[0] = await store.reviewed()
+
+            # A first start reviews nothing from before it: the next month is the first.
+            if reviewed[0] is None:
+                reviewed[0] = month
+                await store.save_reviewed(month)
+
+        if reviewed[0] >= month or local.day < REVIEW_DAY or local.hour < REVIEW_HOUR or quiet(now, tz):
+            return []
+
+        synced = (await store.state()).get('synced_at')
+
+        if synced is None or synced.astimezone(tz).date() != local.date():
+            return []
+
+        reviewed[0] = month
+        await store.save_reviewed(month)
+        log.info('monthly review of %s', month)
+
+        return [Ask(chat_id, await review_figures(month, now))]
+
+    async def review_figures(month, now):
+        ''' the review's instruction: budgets, the month by category, and against the one before '''
+
+        begin, finish, first, days, label = month_bounds(month, tz, now)
+        before = (first - timedelta(days=1)).replace(day=1)
+        last_begin, last_finish, _, _, before_label = month_bounds(f'{before:%Y-%m}', tz, now)
+
+        figures = [await budget_status(month),
+                   await spending_summary(first.isoformat(), (first + timedelta(days=days - 1)).isoformat(),
+                                          '', 'category')]
+
+        since = (await store.state()).get('history_from')
+
+        if since is not None and since <= last_begin:
+            spent, _ = await month_spending(begin, finish)
+            previous, _ = await month_spending(last_begin, last_finish)
+            rows = []
+
+            for key in set(spent) | set(previous):
+                now_spent = spent[key][0] if key in spent else Decimal(0)
+                then_spent = previous[key][0] if key in previous else Decimal(0)
+
+                if now_spent > 0 or then_spent > 0:
+                    rows.append((now_spent, then_spent, (spent.get(key) or previous[key])[2]))
+
+            rows.sort(key=lambda row: -row[0])
+            figures.append('\n'.join(
+                [f'Spending by category, {label} against {before_label}:']
+                + [f'- {name}: {money(a)} ({before:%b} {money(b)}, {"+" if a >= b else ""}{money(a - b)})'
+                   for a, b, name in rows[:GROUPS]]))
+        else:
+            figures.append(f'{before_label} is not fully synced, so there is nothing to compare with.')
+
+        return REVIEW.format(day=now.astimezone(tz), label=label, month=month,
+                             before=before_label, figures='\n\n'.join(figures))
 
     async def chosen(account):
         ''' account ids whose name or bank contains account, or None for all '''

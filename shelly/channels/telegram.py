@@ -18,6 +18,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Mes
                           filters)
 
 from shelly.channels.telegram_format import split, to_html
+from shelly.core.tools import Ask
 
 
 log = logging.getLogger(__name__)
@@ -253,10 +254,26 @@ async def tick(bot, agent, allowed, every=TICK):
 
 
 async def tick_once(bot, agent, allowed):
-    for chat_id, text, *record in await agent.registry.poll(datetime.now(timezone.utc)):
+    for item in await agent.registry.poll(datetime.now(timezone.utc)):
+        chat_id = item[0]
+
         if chat_id not in allowed:
             log.warning('not sending to chat %s: it is not allowed', chat_id)
             continue
+
+        if isinstance(item, Ask):
+            # Claude writes this one; one failing must not cost the rest of the tick.
+            try:
+                text = record = await agent.brief(chat_id, item.instruction)
+            except Exception:
+                log.exception('unprompted turn for chat %s failed', chat_id)
+                continue
+
+            if not text:
+                continue
+        else:
+            text, *rest = item[1:]
+            record = rest[0] if rest else text
 
         try:
             await send(bot, chat_id, text)
@@ -264,7 +281,7 @@ async def tick_once(bot, agent, allowed):
             log.exception('could not send an unprompted message to chat %s', chat_id)
             continue
 
-        await agent.inform(chat_id, record[0] if record else text)
+        await agent.inform(chat_id, record)
 
 
 async def keep_typing(bot, chat_id, paused=None):

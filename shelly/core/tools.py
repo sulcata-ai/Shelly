@@ -4,7 +4,7 @@ import inspect
 import json
 import logging
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, NamedTuple
 
 from shelly.core.context import current_chat
 
@@ -63,6 +63,18 @@ class Tool:
             'input_schema': self.input_schema,
             'strict': self.strict,
         }
+
+
+class Ask(NamedTuple):
+    ''' what a poller returns instead of a message when Claude should write it
+
+    The channel runs a turn with instruction as the last user message (not
+    stored: the operator never said it), sends the reply and records it as
+    Shelly's. For what needs judgment, not a template: the monthly money review.
+    '''
+
+    chat_id: int
+    instruction: str
 
 
 class Registry:
@@ -129,7 +141,8 @@ class Registry:
 
         An item may be (chat_id, text, record) instead: text is sent, record is
         what goes in the history -- the same words plus what Claude will need
-        to act on them next turn (ids) but the operator need not see.
+        to act on them next turn (ids) but the operator need not see. Or an
+        Ask, for Claude to write the message.
         '''
 
         self._pollers.append(poller)

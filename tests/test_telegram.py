@@ -13,6 +13,7 @@ from telegram.error import BadRequest
 
 from shelly.channels import telegram as channel_module
 from shelly.channels.telegram import Channel, send
+from shelly.core.tools import Ask, Registry
 
 OPERATOR = 1111
 STRANGER = 9999
@@ -166,6 +167,50 @@ class Send(unittest.TestCase):
         run(send(bot, OPERATOR, '<' * 3000))  # each < becomes &lt;: 12000 characters of HTML
 
         self.assertEqual(bot.sent, [(OPERATOR, '<' * 3000, None)])
+
+
+class Unprompted(unittest.TestCase):
+
+    def tick(self, *items, written='October went well.'):
+        sent, kept, asked = [], [], []
+
+        async def poll(now):
+            return list(items)
+
+        async def brief(chat_id, instruction):
+            asked.append(instruction)
+            return written
+
+        async def inform(chat_id, text):
+            kept.append(text)
+
+        registry = Registry()
+        registry.add_poller(poll)
+        agent = SimpleNamespace(registry=registry, brief=brief, inform=inform)
+        run(channel_module.tick_once(self.bot, agent, {OPERATOR}))
+
+        return [t for _, t, _ in self.bot.sent], kept, asked
+
+    def setUp(self):
+        self.bot = FakeBot()
+
+    def test_an_ask_is_written_by_claude_then_sent_and_kept(self):
+        sent, kept, asked = self.tick(Ask(OPERATOR, '(review October)'), (OPERATOR, 'Reminder'))
+
+        self.assertEqual(asked, ['(review October)'])
+        self.assertEqual(kept, ['October went well.', 'Reminder'])
+        self.assertEqual(len(sent), 2)
+
+    def test_an_ask_that_comes_to_nothing_sends_nothing(self):
+        sent, kept, _ = self.tick(Ask(OPERATOR, '(review October)'), written=None)
+
+        self.assertEqual((sent, kept), ([], []))
+
+    def test_an_ask_for_a_stranger_is_never_written(self):
+        with self.assertLogs(channel_module.log, level='WARNING'):
+            _, _, asked = self.tick(Ask(STRANGER, '(review October)'))
+
+        self.assertEqual(asked, [])
 
 
 if __name__ == '__main__':

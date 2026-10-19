@@ -136,7 +136,11 @@ and left out of that turn, never fatal. A capability can also add a poller
 for what Shelly says unprompted; it marks what it returns as handled. An item may be
 `(chat_id, text, record)`: `text` is sent, and `record` is stored in the history
 instead. It is the same words plus ids Claude needs next turn but the operator need
-not see. A tool that
+not see. An item may also be an `Ask(chat_id, instruction)` (`core/tools.py`), for a
+message that needs judgment rather than a template: the tick runs `Agent.brief()`,
+a turn with `instruction` after the window as a user message that is never stored,
+then sends and `inform()`s the reply. A brief that fails or comes back empty sends
+nothing and is logged (an error nobody asked for helps no one). A tool that
 needs to know which chat it runs for reads `core.context.current_chat`, which the
 agent sets for each turn. Tool handlers
 are async, take the validated input, and return a string (or raise; the loop turns an
@@ -429,6 +433,16 @@ URL that could be logged.
   what was told is `fin_sync._id="budget_alerts"` `{month, sent: {key: percent}}`.
   `set_budget` marks what the month has already passed as told, and its reply
   says so (in the live check Claude had promised an alert that would not come).
+- **Monthly review.** On the 2nd (`REVIEW_DAY`; the last day's charges post
+  late), from 09:00 local and only after a sync that local day, the poller returns
+  an `Ask` to review the month before: the instruction carries `budget_status`,
+  the month's `spending_summary` by category (with its uncategorized merchants),
+  and each category against the month before it (when that month is fully
+  synced). Claude categorizes new merchants and re-checks, then writes how the
+  budgets did, the big changes, anything agreed to watch (from the notes) and
+  one to three suggestions. Once per month: `fin_sync._id="review"` `{month}`.
+  A first start records the previous month as reviewed, so nothing from before
+  Shelly is reviewed. One turn, a few tool rounds, about $0.20–0.40.
 - **Errors are told once.** Bank messages from the account set (a connection that
   needs signing in again) are sent as "🏦 Your bank connection reported" when new;
   a 402 (subscription lapsed) or 403 (access revoked) as "🏦 Bank sync stopped",
@@ -533,6 +547,7 @@ Later — candidates, not commitments
 - [x] Finance: SimpleFIN sync, balances, transactions, spending summaries (first real sync 2026-10-16)
 - [x] Finance: merchant categories Shelly assigns (the operator's banks send no merchant code)
 - [x] Finance: monthly budgets per category, month to date in the prompt, 80%/100% alerts
+- [x] Finance: monthly review on the 2nd, written by Claude from computed figures (`Ask`)
 - [x] Dashboard: a view of the to-do list
 - [x] Commands: `/reset` (start a fresh window), `/status`
 - [x] Dashboard: conversation view and usage in `../Shelly-Web-App` (live at sulcata.ai)

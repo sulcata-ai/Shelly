@@ -18,6 +18,8 @@ the categorize tool:
   {category, monthly (decimal string), updated_at}.
 - fin_sync, _id "budget_alerts": {month: "YYYY-MM", sent: {category key: highest
   threshold told}} -- kept apart from "state", which the sync rewrites.
+- fin_sync, _id "review": {month: "YYYY-MM"} -- the last month the monthly review
+  covered (or, on a first start, the month before Shelly could review one).
 - fin_categories: one per merchant, _id the merchant's lowercased name as the
   summaries show it: {category, updated_at}. Shelly assigns them; they apply to
   past and future transactions alike.
@@ -201,3 +203,13 @@ class Finance:
 
     async def save_budget_alerts(self, doc):
         await self.sync_docs.replace_one({'_id': 'budget_alerts'}, {**doc, '_id': 'budget_alerts'}, upsert=True)
+
+    async def reviewed(self):
+        ''' the last month reviewed, "YYYY-MM", or None if never '''
+
+        doc = await self.sync_docs.find_one({'_id': 'review'})
+
+        return doc and doc.get('month')
+
+    async def save_reviewed(self, month):
+        await self.sync_docs.replace_one({'_id': 'review'}, {'_id': 'review', 'month': month}, upsert=True)

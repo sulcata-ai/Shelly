@@ -88,6 +88,40 @@ class Agent:
 
             return answer
 
+    async def brief(self, chat_id, instruction):
+        ''' a turn no message started (a poller's Ask): the text to send, or None
+
+        instruction follows the window as a user message but is not stored; the
+        channel records the reply with inform() once it is sent. A failure sends
+        nothing -- an error message nobody asked for helps no one -- and is logged.
+        '''
+
+        async with self._locks[chat_id]:
+            messages = await self.history.window(chat_id)
+
+            if messages and messages[-1]['role'] == 'user':
+                messages[-1] = {**messages[-1], 'content': f'{messages[-1]["content"]}\n\n{instruction}'}
+            else:
+                messages.append({'role': 'user', 'content': instruction})
+
+            turn = TurnUsage(chat_id)
+            current_chat.set(chat_id)
+
+            try:
+                answer, keep = await self._run(messages, turn)
+            except anthropic.APIError as error:
+                log.error('claude request failed: %s', error)
+                turn.outcome = 'error'
+                answer, keep = None, False
+
+            await self._record(turn)
+
+        if not keep:
+            log.warning('unprompted turn for chat %s came to nothing; not sent', chat_id)
+            return None
+
+        return answer
+
     async def inform(self, chat_id, text):
         ''' record something Shelly said unprompted (a reminder), so later turns see it
 

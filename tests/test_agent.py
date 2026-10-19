@@ -233,6 +233,26 @@ class Tools(AgentCase):
         self.assertEqual(self.stored(), [('user', 'go')])
 
 
+class Brief(AgentCase):
+
+    def test_the_instruction_follows_the_window_and_nothing_is_stored(self):
+        agent = self.make(response(text('hey')), response(text('October went well.')))
+        run(agent.reply(1, 'hi'))
+
+        self.assertEqual(run(agent.brief(1, '(review October)')), 'October went well.')
+        self.assertEqual(self.claude.requests[-1]['messages'][-1], {'role': 'user', 'content': '(review October)'})
+        self.assertEqual(self.stored(), [('user', 'hi'), ('assistant', 'hey')])
+
+    def test_a_failure_sends_nothing(self):
+        error = anthropic.APIConnectionError(request=httpx2.Request('POST', 'https://api.anthropic.com'))
+        agent = self.make(error=error)
+
+        with self.assertLogs(agent_module.log, level='WARNING'):
+            self.assertIsNone(run(agent.brief(1, '(review October)')))
+
+        self.assertEqual(self.stored(), [])
+
+
 class Reset(AgentCase):
 
     def test_after_reset_claude_sees_only_new_messages(self):

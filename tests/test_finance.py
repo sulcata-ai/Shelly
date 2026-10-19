@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from shelly.capabilities import finance
-from shelly.core.tools import Registry
+from shelly.core.tools import Ask, Registry
 from shelly.integrations import simplefin
 from shelly.integrations.simplefin import SimpleFin, SimpleFinError
 from shelly.memory.finance import Finance
@@ -370,6 +370,63 @@ class Tools(unittest.TestCase):
 
         self.assertEqual({t['strict'] for t in params}, {False})
         self.assertEqual(sum(unions(t['input_schema']) for t in params), 0)
+
+
+class Review(unittest.TestCase):
+    ''' the traps: a review of a month from before Shelly, one sent twice (or again
+    after a restart), and one written before the month's last charges synced '''
+
+    NOV_1 = datetime(2026, 11, 1, 21, 0, tzinfo=timezone.utc)       # Sun 15:00 local
+    NOV_2_EARLY = datetime(2026, 11, 2, 14, 0, tzinfo=timezone.utc)  # Mon 08:00 local
+    NOV_2 = datetime(2026, 11, 2, 16, 0, tzinfo=timezone.utc)        # Mon 10:00 local
+
+    def setUp(self):
+        self.store = Finance(FakeDb())
+
+    def register(self, bridge=None):
+        registry = Registry()
+        finance.register(registry, bridge or FakeBridge({'accounts': []}), self.store, TZ, CHAT)
+        return registry
+
+    def asks(self, registry, now):
+        return [item for item in run(registry.poll(now)) if isinstance(item, Ask)]
+
+    def spend(self, id, value, when):
+        run(self.store.save({'accounts': [account('card', 'Card', '0', [tx(id, value, when, mcc='5812')])]},
+                            {}, when - timedelta(days=1), when))
+
+    def test_a_first_start_reviews_nothing_from_before_it(self):
+        self.assertEqual(self.asks(self.register(), NOW), [])
+        self.assertEqual(run(self.store.reviewed()), '2026-09')
+
+    def test_last_month_is_reviewed_once_on_the_second_after_a_sync(self):
+        run(self.store.save_reviewed('2026-09'))
+        self.spend('1', '-80.00', datetime(2026, 9, 10, 18, 0, tzinfo=timezone.utc))
+        self.spend('2', '-120.00', datetime(2026, 10, 10, 18, 0, tzinfo=timezone.utc))
+        run(self.store.set_budget('Dining', '100', NOW))
+        registry = self.register()
+
+        self.assertEqual(self.asks(registry, self.NOV_1), [])            # the 1st: too early
+        self.assertEqual(self.asks(registry, self.NOV_2_EARLY), [])      # 08:00: too early
+        asks = self.asks(registry, self.NOV_2)
+
+        self.assertEqual(len(asks), 1)
+        self.assertEqual(asks[0].chat_id, CHAT)
+        self.assertIn('monthly money review of October 2026', asks[0].instruction)
+        self.assertIn('- Dining: $120.00 of $100.00 (120%), $20.00 over', asks[0].instruction)
+        self.assertIn('against September 2026:\n- Dining: $120.00 (Sep $80.00, +$40.00)', asks[0].instruction)
+        self.assertEqual(self.asks(registry, self.NOV_2 + timedelta(hours=6)), [])
+        self.assertEqual(self.asks(self.register(), self.NOV_2 + timedelta(hours=7)), [])   # restarted
+
+    def test_it_waits_for_a_sync_that_day(self):
+        run(self.store.save_reviewed('2026-09'))
+        run(self.store.save_state({'synced_at': self.NOV_1, 'errors': []}))
+        registry = self.register(FakeBridge(error=SimpleFinError('Bridge down', 500)))
+
+        with self.assertLogs(finance.log, level='WARNING'):
+            self.assertEqual(self.asks(registry, self.NOV_2), [])
+
+        self.assertEqual(run(self.store.reviewed()), '2026-09')
 
 
 if __name__ == '__main__':
