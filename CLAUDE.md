@@ -548,6 +548,12 @@ Later — candidates, not commitments
 - [x] Finance: merchant categories Shelly assigns (the operator's banks send no merchant code)
 - [x] Finance: monthly budgets per category, month to date in the prompt, 80%/100% alerts
 - [x] Finance: monthly review on the 2nd, written by Claude from computed figures (`Ask`)
+- [ ] Finance: recurring charges and subscriptions -- detect repeats per merchant (weekly,
+  monthly, yearly) from the synced transactions, list them with a yearly cost, alert on a
+  new one, a price rise or a missed one; feed the monthly review. Needs ~3 months of
+  history (there since 2026-10); yearly ones only after they have charged once
+- [ ] Finance: bill due dates -- SimpleFIN sends none, so the operator tells Shelly each
+  once; repeating to-do reminders may already be enough before building anything
 - [x] Dashboard: a view of the to-do list
 - [x] Commands: `/reset` (start a fresh window), `/status`
 - [x] Dashboard: conversation view and usage in `../Shelly-Web-App` (live at sulcata.ai)
