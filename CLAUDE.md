@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Shelly is a personal AI assistant: Claude (via the Anthropic API) that the operator
 talks to over Telegram. It is built to grow — new capabilities arrive as modules that
 give Claude tools, without changes to the core. The front end and dashboard live in
-`../Shelly-Web-App` (Flask, deployed on Railway at sulcata.ai); Shelly itself runs on
-the Jetson.
+`../Shelly-Web-App` (Flask, the service `shelly-web` on the same Jetson, LAN only at
+`http://192.168.1.199:8000`); Shelly itself runs on the Jetson.
 
 Status: **v1 runs end to end over Telegram (@sulcata_ai_bot) as a systemd user
 service on the Jetson.** The roadmap at the bottom is the work tracker —
@@ -556,7 +556,7 @@ Later — candidates, not commitments
   once; repeating to-do reminders may already be enough before building anything
 - [x] Dashboard: a view of the to-do list
 - [x] Commands: `/reset` (start a fresh window), `/status`
-- [x] Dashboard: conversation view and usage in `../Shelly-Web-App` (live at sulcata.ai)
+- [x] Dashboard: conversation view and usage in `../Shelly-Web-App` (LAN only on the Jetson since 2026-11-27)
 - [x] Usage/cost logging per turn (`response.usage`)
 - [x] Approval prompts in Telegram before tools with side effects run
 - [x] Rotate `logs/shelly.log` (it is appended to forever)
